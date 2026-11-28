@@ -66,6 +66,20 @@
                 </configuration>
             </plugin>
 
+            <!-- Формирование исполняемого JAR с указанием Main-Class -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.2</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>ru.promoit.shortener.Main</mainClass>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
+
             <!-- Анализ покрытия кода тестами JaCoCo (с поддержкой Java 25 через ASM 9.8) -->
             <plugin>
                 <groupId>org.jacoco</groupId>
