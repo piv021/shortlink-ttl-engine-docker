@@ -1,6 +1,9 @@
 package ru.promoit.shortener;
 
+import java.io.IOException;
 import java.time.Clock;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
@@ -15,13 +18,17 @@ import ru.promoit.shortener.infra.InMemoryLinkRepository;
 import ru.promoit.shortener.infra.InMemoryNotificationAdapter;
 import ru.promoit.shortener.infra.ShortCodeGenerator;
 import ru.promoit.shortener.ui.ConsoleController;
+import ru.promoit.shortener.ui.HttpServerController;
 
 public class Main {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws IOException, InterruptedException {
+        boolean cliMode = Arrays.asList(args).contains("--cli")
+                || "cli".equalsIgnoreCase(System.getenv("APP_MODE"));
+
         AppConfig config = new AppConfig("application.properties");
         LinkRepository repository = new InMemoryLinkRepository();
         NotificationPort notificationPort = new InMemoryNotificationAdapter();
-        BrowserPort browserPort = new DesktopBrowserAdapter();
+        BrowserPort browserPort = cliMode ? new DesktopBrowserAdapter() : _ -> {};
         ShortCodeGenerator codeGenerator = new ShortCodeGenerator();
 
         UrlShortenerService service = new UrlShortenerService(
@@ -37,8 +44,33 @@ public class Main {
                     config.cleanupIntervalSeconds(),
                     TimeUnit.SECONDS);
 
-            ConsoleController controller = new ConsoleController(service, notificationPort);
-            controller.start();
+            if (cliMode) {
+                ConsoleController controller = new ConsoleController(service, notificationPort);
+                controller.start();
+                return;
+            }
+
+            int port = resolvePort(System.getenv("PORT"));
+            HttpServerController httpController = new HttpServerController(service, notificationPort, config, port);
+            CountDownLatch shutdownLatch = new CountDownLatch(1);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                httpController.stop();
+                shutdownLatch.countDown();
+            }));
+            httpController.start();
+            System.out.println("ShortLink TTL Engine HTTP server started on port " + httpController.getPort());
+            shutdownLatch.await();
         }
+    }
+
+    static int resolvePort(String rawPort) {
+        if (rawPort == null || rawPort.isBlank()) {
+            return 8080;
+        }
+        int parsed = Integer.parseInt(rawPort.trim());
+        if (parsed <= 0 || parsed > 65535) {
+            throw new IllegalArgumentException("Некорректный порт: " + rawPort);
+        }
+        return parsed;
     }
 }

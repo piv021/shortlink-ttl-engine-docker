@@ -1,0 +1,4 @@
+# Шаблон inventory без секретных значений.
+# Во время CI/CD реальный файл inventory.ini создаётся динамически из GitHub Actions Secrets.
+[app_servers]
+prod_server ansible_host=YOUR_SERVER_IP ansible_port=2222 ansible_user=deploy_user

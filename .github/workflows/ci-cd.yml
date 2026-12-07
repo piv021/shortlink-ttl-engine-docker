@@ -1,4 +1,4 @@
-name: CI/CD Pipeline - Build, Test and Push Docker Image
+name: CI/CD Pipeline - Security, Tests, Docker, GHCR and Ansible Deploy
 
 on:
   push:
@@ -13,43 +13,213 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  security-checks:
+    name: Security (SAST, SCA, Secrets & IaC)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Prepare security reports directory
+        run: mkdir -p reports
+
+      - name: SAST - Semgrep static code analysis
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" -w /src semgrep/semgrep:latest \
+            semgrep scan --config p/java --config p/owasp-top-ten --error \
+            --sarif-output=reports/semgrep.sarif \
+            --text-output=reports/semgrep.txt src
+          echo "### SAST (Semgrep)" >> "$GITHUB_STEP_SUMMARY"
+          cat reports/semgrep.txt >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload Semgrep SARIF to GitHub Security
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: reports/semgrep.sarif
+          category: semgrep-java
+
+      - name: SCA - Trivy dependency vulnerability scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: table
+          output: reports/trivy-sca.txt
+          severity: CRITICAL,HIGH,MEDIUM,LOW
+
+      - name: SCA - Fail on CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Secret Scanning - Gitleaks
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --verbose --redact --report-format json --report-path /repo/reports/gitleaks.json
+
+      - name: IaC Lint - Hadolint (Dockerfile)
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+
+      - name: IaC Lint - Ansible Lint
+        run: |
+          python3 -m venv /tmp/ansible-venv
+          /tmp/ansible-venv/bin/pip install --quiet ansible ansible-lint
+          /tmp/ansible-venv/bin/ansible-lint ansible/deploy.yml | tee reports/ansible-lint.txt
+
+      - name: Write Security Summary
+        if: always()
+        run: |
+          {
+            echo "### SCA (Trivy FS)"
+            echo '```'
+            cat reports/trivy-sca.txt || echo "No Trivy SCA report"
+            echo '```'
+            echo "### IaC (Ansible Lint)"
+            echo '```'
+            cat reports/ansible-lint.txt || echo "No ansible-lint report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload security reports artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-reports
+          path: reports/
+
   build-and-test:
-    name: Build, Test & Verify (Maven + JDK 25)
+    name: Build, Unit & Integration Tests (Maven + JDK 25)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 25 (LTS)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
-          java-version: '25'
-          distribution: 'temurin'
+          java-version: "25"
+          distribution: "temurin"
           cache: maven
 
       - name: Check code formatting (Spotless)
         run: mvn spotless:check
 
-      - name: Build and run unit tests with JaCoCo coverage
+      - name: Build, run unit/integration tests and check JaCoCo coverage
         run: mvn -B clean verify
 
-  build-and-push-docker:
-    name: Build and Push Docker Image to GHCR
-    needs: build-and-test
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: maven-test-and-coverage-reports
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+
+  docker-build-and-e2e:
+    name: Docker Multistage Build, Image Scan & E2E
+    needs: [ security-checks, build-and-test ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build multistage Docker image for verification
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: shortlink-ttl-engine:e2e-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Prepare verification reports directory
+        run: mkdir -p reports
+
+      - name: Container Scan - Trivy image vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: shortlink-ttl-engine:e2e-${{ github.sha }}
+          format: table
+          output: reports/trivy-image.txt
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Run E2E scenario against Docker container
+        run: |
+          docker run -d --name shortlink-e2e -p 18080:8080 shortlink-ttl-engine:e2e-${{ github.sha }}
+          python3 tests/e2e/e2e_docker_test.py http://127.0.0.1:18080 | tee reports/e2e-docker.log
+          docker exec shortlink-e2e id | tee -a reports/e2e-docker.log
+
+      - name: Stop E2E container
+        if: always()
+        run: docker rm -f shortlink-e2e || true
+
+      - name: Write Docker E2E & Trivy Summary
+        if: always()
+        run: |
+          {
+            echo "### Container E2E Results"
+            echo '```'
+            cat reports/e2e-docker.log || echo "No E2E log"
+            echo '```'
+            echo "### Trivy Image Scan (CRITICAL/HIGH, unfixed ignored)"
+            echo '```'
+            cat reports/trivy-image.txt || echo "No Trivy image report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Docker E2E and Trivy reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-e2e-and-trivy-reports
+          path: reports/
+
+  publish-image:
+    name: Publish Docker Image to GHCR
+    needs: [ docker-build-and-e2e ]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_tag: ${{ steps.ver.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Compute immutable version tag
+        id: ver
+        run: |
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          echo "tag=1.0.0-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -57,17 +227,18 @@ jobs:
 
       - name: Extract Docker metadata and tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
+            type=raw,value=${{ steps.ver.outputs.tag }}
+            type=raw,value=sha-${{ steps.ver.outputs.short_sha }}
             type=raw,value=1.0.0,enable={{is_default_branch}}
-            type=sha,prefix=sha-,format=short
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push multistage Docker image
-        uses: docker/build-push-action@v6
+      - name: Build and push multistage Docker image to GHCR
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true
@@ -75,3 +246,73 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy-ansible:
+    name: Deploy to Remote Linux Server via Ansible
+    needs: [ publish-image ]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Ansible
+        run: |
+          command -v ansible-playbook >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ansible)
+
+      - name: Configure SSH key, known_hosts and dynamic inventory
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -m 700 -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          cat > /tmp/inventory.ini <<EOF
+          [app_servers]
+          prod_server ansible_host=${SSH_HOST} ansible_port=${SSH_PORT} ansible_user=${SSH_USER} ansible_ssh_private_key_file=~/.ssh/id_deploy ansible_ssh_common_args='-o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts'
+          EOF
+          chmod 600 /tmp/inventory.ini
+
+      - name: Run Ansible Playbook to deploy container
+        env:
+          ANSIBLE_CONFIG: ansible/ansible.cfg
+          ANSIBLE_HOST_KEY_CHECKING: "True"
+        run: |
+          mkdir -p reports
+          ansible-playbook -i /tmp/inventory.ini ansible/deploy.yml \
+            -e "image_name=${{ github.repository }}" \
+            -e "image_tag=${{ needs.publish-image.outputs.image_tag }}" \
+            -e "ghcr_username=${{ github.actor }}" \
+            -e "ghcr_token=${{ secrets.GITHUB_TOKEN }}" | tee reports/ansible-deploy.log
+
+      - name: Verify deployed application over HTTP
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          curl -fsS "http://${SSH_HOST}:8080/health" | tee reports/remote-health.json
+          python3 tests/e2e/e2e_docker_test.py "http://${SSH_HOST}:8080" | tee reports/remote-e2e.log
+          {
+            echo "### Remote Deployment Verification"
+            echo '```'
+            cat reports/remote-health.json
+            echo ""
+            cat reports/remote-e2e.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary SSH credentials
+        if: always()
+        run: rm -f ~/.ssh/id_deploy ~/.ssh/known_hosts /tmp/inventory.ini
+
+      - name: Upload deployment verification artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deploy-verification-reports
+          path: reports/

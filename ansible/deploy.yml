@@ -1,0 +1,69 @@
+---
+- name: Deploy ShortLink TTL Engine container idempotently
+  hosts: app_servers
+  become: false
+  vars:
+    registry: "ghcr.io"
+    image_name: "piv021/shortlink-ttl-engine-docker"
+    image_tag: "1.0.0"
+    container_name: "shortlink-ttl-engine"
+    host_port: 8080
+    container_port: 8080
+    ghcr_username: ""
+    ghcr_token: ""
+
+  tasks:
+    - name: Ensure Docker Python SDK is installed on target host
+      ansible.builtin.apt:
+        name: python3-docker
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure Docker service is running and enabled
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Log in to Container Registry when credentials are provided
+      community.docker.docker_login:
+        registry_url: "{{ registry }}"
+        username: "{{ ghcr_username }}"
+        password: "{{ ghcr_token }}"
+        state: present
+      when:
+        - ghcr_username | length > 0
+        - ghcr_token | length > 0
+      no_log: true
+
+    - name: Run ShortLink TTL Engine container idempotently
+      community.docker.docker_container:
+        name: "{{ container_name }}"
+        image: "{{ registry }}/{{ image_name }}:{{ image_tag }}"
+        state: started
+        restart_policy: unless-stopped
+        pull: true
+        pull_check_mode_behavior: always
+        published_ports:
+          - "{{ host_port }}:{{ container_port }}"
+        env:
+          PORT: "{{ container_port | string }}"
+        comparisons:
+          image: strict
+          published_ports: strict
+          env: strict
+
+    - name: Wait for application health endpoint to respond
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ host_port }}/health"
+        method: GET
+        status_code: 200
+        return_content: true
+      register: health_check
+      retries: 15
+      delay: 2
+      until:
+        - health_check.status == 200
+        - "'\"status\":\"UP\"' in health_check.content"
+      changed_when: false
