@@ -77,6 +77,7 @@ jobs:
 
       - name: IaC Lint - Ansible Lint
         run: |
+          set -o pipefail
           python3 -m venv /tmp/ansible-venv
           /tmp/ansible-venv/bin/pip install --quiet ansible ansible-lint
           /tmp/ansible-venv/bin/ansible-lint ansible/deploy.yml | tee reports/ansible-lint.txt
@@ -165,6 +166,7 @@ jobs:
 
       - name: Run E2E scenario against Docker container
         run: |
+          set -o pipefail
           docker run -d --name shortlink-e2e -p 18080:8080 shortlink-ttl-engine:e2e-${{ github.sha }}
           python3 tests/e2e/e2e_docker_test.py http://127.0.0.1:18080 | tee reports/e2e-docker.log
           docker exec shortlink-e2e id | tee -a reports/e2e-docker.log
