@@ -254,6 +254,7 @@ jobs:
     needs: [ publish-image ]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -275,9 +276,42 @@ jobs:
           chmod 600 ~/.ssh/id_deploy
           printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
+          sed 's/^          //' <<'PY' > /tmp/banner_proxy.py
+          #!/usr/bin/env python3
+          import os, select, socket, sys
+          def write_all(fd, data):
+              view = memoryview(data)
+              while view:
+                  view = view[os.write(fd, view):]
+          s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=15)
+          b = b""
+          while b"\n" not in b:
+              c = s.recv(1)
+              if not c:
+                  break
+              b += c
+          if b:
+              write_all(1, b)
+          while True:
+              r, _, _ = select.select([s, 0], [], [], 30)
+              if not r:
+                  continue
+              if s in r:
+                  d = s.recv(65536)
+                  if not d:
+                      break
+                  write_all(1, d)
+              if 0 in r:
+                  d = os.read(0, 65536)
+                  if not d:
+                      break
+                  s.sendall(d)
+          s.close()
+          PY
+          chmod 755 /tmp/banner_proxy.py
           cat > /tmp/inventory.ini <<EOF
           [app_servers]
-          prod_server ansible_host=${SSH_HOST} ansible_port=${SSH_PORT} ansible_user=${SSH_USER} ansible_ssh_private_key_file=~/.ssh/id_deploy ansible_ssh_common_args='-o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts'
+          prod_server ansible_host=${SSH_HOST} ansible_port=${SSH_PORT} ansible_user=${SSH_USER} ansible_ssh_private_key_file=~/.ssh/id_deploy ansible_ssh_common_args='-o ControlMaster=no -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ProxyCommand="/tmp/banner_proxy.py %h %p"'
           EOF
           chmod 600 /tmp/inventory.ini
 
@@ -286,8 +320,9 @@ jobs:
           ANSIBLE_CONFIG: ansible/ansible.cfg
           ANSIBLE_HOST_KEY_CHECKING: "True"
         run: |
+          set -o pipefail
           mkdir -p reports
-          ansible-playbook -i /tmp/inventory.ini ansible/deploy.yml \
+          timeout 240 ansible-playbook -i /tmp/inventory.ini ansible/deploy.yml \
             -e "image_name=${{ github.repository }}" \
             -e "image_tag=${{ needs.publish-image.outputs.image_tag }}" \
             -e "ghcr_username=${{ github.actor }}" \
@@ -297,8 +332,9 @@ jobs:
         env:
           APP_URL: ${{ secrets.APP_URL }}
         run: |
-          curl -fsS "${APP_URL}/health" | tee reports/remote-health.json
-          python3 tests/e2e/e2e_docker_test.py "${APP_URL}" | tee reports/remote-e2e.log
+          set -o pipefail
+          curl -4 --connect-timeout 15 --max-time 30 -fsS "${APP_URL}/health" | tee reports/remote-health.json
+          timeout 90 python3 tests/e2e/e2e_docker_test.py "${APP_URL}" | tee reports/remote-e2e.log
           {
             echo "### Remote Deployment Verification"
             echo '```'
@@ -310,7 +346,7 @@ jobs:
 
       - name: Clean up temporary SSH credentials
         if: always()
-        run: rm -f ~/.ssh/id_deploy ~/.ssh/known_hosts /tmp/inventory.ini
+        run: rm -f ~/.ssh/id_deploy ~/.ssh/known_hosts /tmp/inventory.ini /tmp/banner_proxy.py
 
       - name: Upload deployment verification artifact
         if: always()
