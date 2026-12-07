@@ -26,6 +26,12 @@
         state: started
         enabled: true
 
+    - name: Ensure Nginx reverse proxy service is running and enabled
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: started
+        enabled: true
+
     - name: Log in to Container Registry when credentials are provided
       community.docker.docker_login:
         registry_url: "{{ registry }}"
@@ -46,7 +52,7 @@
         pull: true
         pull_check_mode_behavior: always
         published_ports:
-          - "{{ host_port }}:{{ container_port }}"
+          - "127.0.0.1:{{ host_port }}:{{ container_port }}"
         env:
           PORT: "{{ container_port | string }}"
         comparisons:

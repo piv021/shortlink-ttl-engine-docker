@@ -291,12 +291,12 @@ jobs:
             -e "ghcr_username=${{ github.actor }}" \
             -e "ghcr_token=${{ secrets.GITHUB_TOKEN }}" | tee reports/ansible-deploy.log
 
-      - name: Verify deployed application over HTTP
+      - name: Verify deployed application over HTTPS
         env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
+          APP_URL: ${{ secrets.APP_URL }}
         run: |
-          curl -fsS "http://${SSH_HOST}:8080/health" | tee reports/remote-health.json
-          python3 tests/e2e/e2e_docker_test.py "http://${SSH_HOST}:8080" | tee reports/remote-e2e.log
+          curl -fsS "${APP_URL}/health" | tee reports/remote-health.json
+          python3 tests/e2e/e2e_docker_test.py "${APP_URL}" | tee reports/remote-e2e.log
           {
             echo "### Remote Deployment Verification"
             echo '```'
