@@ -319,12 +319,18 @@ jobs:
           PY
           chmod 755 /tmp/banner_proxy.py
           python3 -m py_compile /tmp/banner_proxy.py
-          ssh -p "${SSH_PORT}" -i ~/.ssh/id_deploy -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ProxyCommand="/tmp/banner_proxy.py %h %p" "${SSH_USER}@${SSH_HOST}" 'echo SSH_PREFLIGHT_OK'
+          SSH_OPTS='-o ControlMaster=no -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o KexAlgorithms=curve25519-sha256,ecdh-sha2-nistp256 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ProxyCommand="/tmp/banner_proxy.py %h %p"'
+          for attempt in 1 2 3; do
+            if timeout 25 ssh -p "${SSH_PORT}" -i ~/.ssh/id_deploy -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o KexAlgorithms=curve25519-sha256,ecdh-sha2-nistp256 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ProxyCommand="/tmp/banner_proxy.py %h %p" "${SSH_USER}@${SSH_HOST}" 'echo SSH_PREFLIGHT_OK'; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] && sleep 3 || exit 1
+          done
           cat > /tmp/inventory.ini <<EOF
           localhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3
 
           [app_servers]
-          prod_server ansible_host=${SSH_HOST} ansible_port=${SSH_PORT} ansible_user=${SSH_USER} ansible_ssh_private_key_file=~/.ssh/id_deploy ansible_ssh_common_args='-o ControlMaster=no -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ProxyCommand="/tmp/banner_proxy.py %h %p"'
+          prod_server ansible_host=${SSH_HOST} ansible_port=${SSH_PORT} ansible_user=${SSH_USER} ansible_ssh_private_key_file=~/.ssh/id_deploy ansible_ssh_common_args='${SSH_OPTS}'
           EOF
           chmod 600 /tmp/inventory.ini
 
