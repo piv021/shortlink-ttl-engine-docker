@@ -32,16 +32,83 @@
         state: started
         enabled: true
 
-    - name: Log in to Container Registry when credentials are provided
-      community.docker.docker_login:
-        registry_url: "{{ registry }}"
-        username: "{{ ghcr_username }}"
-        password: "{{ ghcr_token }}"
-        state: present
-      when:
-        - ghcr_username | length > 0
-        - ghcr_token | length > 0
-      no_log: true
+    - name: Check whether target Docker image already exists on host
+      community.docker.docker_image_info:
+        name: "{{ registry }}/{{ image_name }}:{{ image_tag }}"
+      register: remote_image_info
+
+    - name: Ensure target Docker image is available on target host
+      when: remote_image_info.images | length == 0 or image_tag == 'latest'
+      block:
+        - name: Log in to Container Registry when credentials are provided
+          community.docker.docker_login:
+            registry_url: "{{ registry }}"
+            username: "{{ ghcr_username }}"
+            password: "{{ ghcr_token }}"
+            state: present
+          when:
+            - ghcr_username | length > 0
+            - ghcr_token | length > 0
+          no_log: true
+
+        - name: Pull target Docker image from registry
+          community.docker.docker_image:
+            name: "{{ registry }}/{{ image_name }}"
+            tag: "{{ image_tag }}"
+            source: pull
+          retries: 2
+          delay: 2
+          register: pull_image_result
+          until: pull_image_result is succeeded
+
+      rescue:
+        - name: Transfer target Docker image from controller fallback
+          block:
+            - name: Log in to Container Registry on controller when credentials are provided
+              delegate_to: localhost
+              community.docker.docker_login:
+                registry_url: "{{ registry }}"
+                username: "{{ ghcr_username }}"
+                password: "{{ ghcr_token }}"
+                state: present
+              when:
+                - ghcr_username | length > 0
+                - ghcr_token | length > 0
+              no_log: true
+
+            - name: Pull and export Docker image archive on controller
+              delegate_to: localhost
+              community.docker.docker_image:
+                name: "{{ registry }}/{{ image_name }}"
+                tag: "{{ image_tag }}"
+                source: pull
+                archive_path: "/tmp/{{ container_name }}-{{ image_tag }}.tar"
+
+            - name: Upload Docker image archive to target host
+              ansible.builtin.copy:
+                src: "/tmp/{{ container_name }}-{{ image_tag }}.tar"
+                dest: "/tmp/{{ container_name }}-{{ image_tag }}.tar"
+                mode: "0600"
+
+            - name: Load Docker image archive on target host
+              community.docker.docker_image:
+                name: "{{ registry }}/{{ image_name }}"
+                tag: "{{ image_tag }}"
+                source: load
+                load_path: "/tmp/{{ container_name }}-{{ image_tag }}.tar"
+                state: present
+
+          always:
+            - name: Remove temporary image archive from controller
+              delegate_to: localhost
+              ansible.builtin.file:
+                path: "/tmp/{{ container_name }}-{{ image_tag }}.tar"
+                state: absent
+
+            - name: Remove temporary image archive from target host
+              ansible.builtin.file:
+                path: "/tmp/{{ container_name }}-{{ image_tag }}.tar"
+                state: absent
 
     - name: Run ShortLink TTL Engine container idempotently
       community.docker.docker_container:
@@ -49,8 +116,7 @@
         image: "{{ registry }}/{{ image_name }}:{{ image_tag }}"
         state: started
         restart_policy: unless-stopped
-        pull: true
-        pull_check_mode_behavior: always
+        pull: false
         published_ports:
           - "127.0.0.1:{{ host_port }}:{{ container_port }}"
         env:

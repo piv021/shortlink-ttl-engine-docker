@@ -254,7 +254,7 @@ jobs:
     needs: [ publish-image ]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -262,6 +262,15 @@ jobs:
       - name: Install Ansible
         run: |
           command -v ansible-playbook >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ansible)
+          ANSIBLE_PY=$(ansible-playbook --version | sed -n 's/.*(\([^)]*\))$/\1/p')
+          ANSIBLE_PY=${ANSIBLE_PY:-python3}
+          if ! "$ANSIBLE_PY" -c "import docker" >/dev/null 2>&1; then
+            "$ANSIBLE_PY" -m pip install --quiet docker >/dev/null 2>&1 \
+              || pipx inject ansible docker >/dev/null 2>&1 \
+              || pipx inject ansible-core docker >/dev/null 2>&1 \
+              || (sudo apt-get update && sudo apt-get install -y python3-docker)
+          fi
+          "$ANSIBLE_PY" -c "import docker"
 
       - name: Configure SSH key, known_hosts and dynamic inventory
         env:
@@ -282,7 +291,10 @@ jobs:
           def write_all(fd, data):
               view = memoryview(data)
               while view:
-                  view = view[os.write(fd, view):]
+                  try:
+                      view = view[os.write(fd, view):]
+                  except BlockingIOError:
+                      select.select([], [fd], [], 5)
           try:
               s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=15)
               b = b""
@@ -329,7 +341,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p reports
-          timeout 240 ansible-playbook -i /tmp/inventory.ini ansible/deploy.yml \
+          timeout 300 ansible-playbook -i /tmp/inventory.ini ansible/deploy.yml \
             -e "image_name=${{ github.repository }}" \
             -e "image_tag=${{ needs.publish-image.outputs.image_tag }}" \
             -e "ghcr_username=${{ github.actor }}" \
