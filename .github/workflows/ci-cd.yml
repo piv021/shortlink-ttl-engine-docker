@@ -262,15 +262,7 @@ jobs:
       - name: Install Ansible
         run: |
           command -v ansible-playbook >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ansible)
-          ANSIBLE_PY=$(ansible-playbook --version | sed -n 's/.*(\([^)]*\))$/\1/p')
-          ANSIBLE_PY=${ANSIBLE_PY:-python3}
-          if ! "$ANSIBLE_PY" -c "import docker" >/dev/null 2>&1; then
-            "$ANSIBLE_PY" -m pip install --quiet docker >/dev/null 2>&1 \
-              || pipx inject ansible docker >/dev/null 2>&1 \
-              || pipx inject ansible-core docker >/dev/null 2>&1 \
-              || (sudo apt-get update && sudo apt-get install -y python3-docker)
-          fi
-          "$ANSIBLE_PY" -c "import docker"
+          /usr/bin/python3 -c "import docker" >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y python3-docker)
 
       - name: Configure SSH key, known_hosts and dynamic inventory
         env:
@@ -329,6 +321,8 @@ jobs:
           python3 -m py_compile /tmp/banner_proxy.py
           ssh -p "${SSH_PORT}" -i ~/.ssh/id_deploy -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ProxyCommand="/tmp/banner_proxy.py %h %p" "${SSH_USER}@${SSH_HOST}" 'echo SSH_PREFLIGHT_OK'
           cat > /tmp/inventory.ini <<EOF
+          localhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3
+
           [app_servers]
           prod_server ansible_host=${SSH_HOST} ansible_port=${SSH_PORT} ansible_user=${SSH_USER} ansible_ssh_private_key_file=~/.ssh/id_deploy ansible_ssh_common_args='-o ControlMaster=no -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ProxyCommand="/tmp/banner_proxy.py %h %p"'
           EOF
