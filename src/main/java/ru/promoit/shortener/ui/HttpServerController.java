@@ -503,7 +503,7 @@ public class HttpServerController {
                 <body>
                   <div class="container">
                     <div class="card">
-                      <h1>ShortLink TTL Engine (Java 25 LTS)</h1>
+                      <h1>ShortLink TTL Engine</h1>
                       <div class="muted">UUID пользователя: <code id="uuidLabel"></code>
                         <button type="button" class="secondary" onclick="refreshLinks()" style="margin-left:8px;padding:4px 10px;">Обновить</button>
                       </div>
